@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ForeignKey, Index, Numeric, String
+from sqlalchemy import Boolean, ForeignKey, Index, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.database import Base
@@ -23,8 +23,29 @@ class Nutrient(Base):
         index=True,
     )
     nutrient_name: Mapped[str] = mapped_column(String(100), nullable=False)
-    value_per_100g: Mapped[float] = mapped_column(Numeric(10, 3), nullable=False)
+    nutrient_acronym: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="Original CoFID acronym (e.g., KCALS, PROT, FAT)",
+    )
+    value_per_100g: Mapped[float | None] = mapped_column(
+        Numeric(10, 3),
+        nullable=True,
+        comment="Numeric value per 100g. Null if is_trace or is_not_determined is True",
+    )
     unit: Mapped[str] = mapped_column(String(20), nullable=False, default="g")
+    is_trace: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        comment="True if value is 'Tr' (trace amount present)",
+    )
+    is_not_determined: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        comment="True if value is 'N' (present but amount not determined)",
+    )
 
     # Relationships
     food: Mapped["Food"] = relationship("Food", back_populates="nutrients")
@@ -38,8 +59,14 @@ class Nutrient(Base):
 
     def __repr__(self) -> str:
         """String representation."""
+        if self.is_trace:
+            value_str = "Tr"
+        elif self.is_not_determined:
+            value_str = "N"
+        else:
+            value_str = f"{self.value_per_100g} {self.unit}"
         return (
             f"<Nutrient(id={self.id}, food_id={self.food_id}, "
-            f"name='{self.nutrient_name}', value={self.value_per_100g} {self.unit})>"
+            f"name='{self.nutrient_name}', value={value_str})>"
         )
 

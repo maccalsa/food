@@ -1,8 +1,9 @@
 """Food lookup and search service."""
 
+import re
 from typing import TYPE_CHECKING
 
-from rapidfuzz import fuzz, process
+from rapidfuzz import fuzz
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -13,6 +14,70 @@ if TYPE_CHECKING:
     from app.models.nutrient import Nutrient
 
 
+def _calculate_relevance_score(query: str, food_name: str) -> tuple[int, str]:
+    """
+    Calculate relevance score for a food name against a query using multi-tier scoring.
+
+    Returns:
+        Tuple of (score, match_type) where score is 0-100 and match_type describes the match
+    """
+    query_lower = query.lower().strip()
+    name_lower = food_name.lower().strip()
+
+    # Tier 1: Exact match (case-insensitive)
+    if name_lower == query_lower:
+        return 100, "exact"
+
+    # Tier 2: Starts with query
+    if name_lower.startswith(query_lower):
+        # Bonus for shorter names (more specific)
+        length_bonus = max(0, 10 - len(name_lower) // 10)
+        score = 95 - length_bonus
+        return int(score), "starts_with"
+
+    # Tier 3: Word boundary match (query matches at start of a word)
+    # Pattern: word boundary or start of string, then query, then word boundary or end
+    word_boundary_pattern = rf"\b{re.escape(query_lower)}\b"
+    if re.search(word_boundary_pattern, name_lower):
+        # Check if it's at the start of a word
+        start_of_word_pattern = rf"^|\s{re.escape(query_lower)}\b"
+        if re.search(start_of_word_pattern, name_lower):
+            score = 90
+        else:
+            score = 85
+        return score, "word_boundary"
+
+    # Tier 4: Contains as whole word (anywhere)
+    if re.search(word_boundary_pattern, name_lower):
+        # Position matters - earlier is better
+        match_pos = name_lower.find(query_lower)
+        position_penalty = min(15, match_pos // 5)
+        score = 80 - position_penalty
+        return int(score), "whole_word"
+
+    # Tier 5: Contains substring (partial match)
+    if query_lower in name_lower:
+        # Use fuzz.ratio for better substring scoring
+        ratio_score = fuzz.ratio(query_lower, name_lower)
+        # Position matters - earlier is better
+        match_pos = name_lower.find(query_lower)
+        position_penalty = min(20, match_pos // 3)
+        score = max(50, ratio_score - position_penalty)
+        return int(score), "substring"
+
+    # Tier 6: Fuzzy similarity match
+    ratio_score = fuzz.ratio(query_lower, name_lower)
+    partial_score = fuzz.partial_ratio(query_lower, name_lower)
+    # Use weighted combination
+    combined_score = (ratio_score * 0.6 + partial_score * 0.4)
+    if combined_score >= 60:
+        return int(combined_score), "fuzzy"
+    elif combined_score >= 40:
+        return int(combined_score), "fuzzy_low"
+
+    return 0, "no_match"
+
+
 async def search_foods(
     session: AsyncSession,
     query: str,
@@ -20,21 +85,29 @@ async def search_foods(
     min_score: int = 60,
 ) -> list[Food]:
     """
-    Search for foods using fuzzy matching.
+    Search for foods using multi-tier relevance scoring.
+
+    Scoring tiers (highest to lowest priority):
+    1. Exact match (100)
+    2. Starts with query (90-95)
+    3. Word boundary match (80-90)
+    4. Contains as whole word (70-80)
+    5. Contains substring (50-70)
+    6. Fuzzy match (40-60)
 
     Args:
         session: Database session
         query: Search query
         limit: Maximum number of results
-        min_score: Minimum fuzzy match score (0-100)
+        min_score: Minimum relevance score (0-100)
 
     Returns:
-        List of matching Food objects
+        List of matching Food objects, sorted by relevance score (highest first)
     """
     if not query or not query.strip():
         return []
 
-    query_normalized = query.strip().lower()
+    query_normalized = query.strip()
 
     # Get all foods (for small datasets, this is fine; for large datasets, use full-text search)
     result = await session.execute(
@@ -42,23 +115,18 @@ async def search_foods(
     )
     all_foods = result.scalars().all()
 
-    # Use rapidfuzz for fuzzy matching
-    matches = process.extract(
-        query_normalized,
-        [food.name for food in all_foods],
-        scorer=fuzz.partial_ratio,
-        limit=limit,
-        score_cutoff=min_score,
-    )
+    # Calculate relevance scores for all foods
+    scored_foods: list[tuple[Food, int, str]] = []
+    for food in all_foods:
+        score, match_type = _calculate_relevance_score(query_normalized, food.name)
+        if score >= min_score:
+            scored_foods.append((food, score, match_type))
 
-    # Create a map of name to food for quick lookup
-    food_map = {food.name: food for food in all_foods}
+    # Sort by score (descending), then by name length (shorter = more specific)
+    scored_foods.sort(key=lambda x: (-x[1], len(x[0].name)))
 
-    # Return foods in order of match score
-    matched_foods: list[Food] = []
-    for name, score, _ in matches:
-        if name in food_map:
-            matched_foods.append(food_map[name])
+    # Return top results
+    matched_foods = [food for food, score, _ in scored_foods[:limit]]
 
     return matched_foods
 

@@ -56,8 +56,18 @@ docker-down: ## Stop services
 docker-logs: ## View docker logs
 	docker-compose logs -f
 
-extract-data: ## Run data extraction script
+extract-data: ## Run data extraction script (parse + insert)
 	poetry run python scripts/extract_cofid_data.py
+
+parse-only: ## Parse Excel and save to JSON (no database insertion)
+	poetry run python scripts/extract_cofid_data.py --parse-only
+
+load-json: ## Load from JSON and insert into database
+	@if [ -z "$(JSON)" ]; then \
+		echo "Error: JSON file path required. Usage: make load-json JSON=path/to/file.json"; \
+		exit 1; \
+	fi
+	poetry run python scripts/extract_cofid_data.py --load-json $(JSON)
 
 run: ## Run development server
 	poetry run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
